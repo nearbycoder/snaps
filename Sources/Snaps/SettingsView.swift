@@ -169,7 +169,7 @@ struct SettingsView: View {
                 SettingToggle(
                     "Record microphone",
                     detail: settings.recordMicrophone && settings.recordSystemAudio
-                        ? "Use headphones to keep speaker playback out of the microphone."
+                        ? "If the microphone hears your speakers, Snaps takes that echo out."
                         : "Snaps asks for access the first time.",
                     isOn: $settings.recordMicrophone
                 )
