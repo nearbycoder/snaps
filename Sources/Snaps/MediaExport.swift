@@ -118,6 +118,10 @@ enum MediaExport {
 
     /// Mixes a recording's separate system audio and microphone tracks into one, copying the video as is.
     /// Both keep their level; a limiter catches the moments their sum would go over full scale.
+    ///
+    /// The first audio track is the computer's sound and the second the microphone, as `RecordingWriter` adds
+    /// them. When the microphone picked up the computer's sound from the speakers, that echo is taken out of
+    /// the microphone first (see `EchoRemoval`); if that fails, the tracks are mixed as they are.
     static func mixAudioTracks(_ url: URL) async throws {
         let asset = AVURLAsset(url: url)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
@@ -127,59 +131,95 @@ enum MediaExport {
         defer { try? FileManager.default.removeItem(at: temp) }
 
         try await Task.detached(priority: .userInitiated) {
-            let reader = try AVAssetReader(asset: asset)
-            let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
-            let audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 2,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsNonInterleaved: false,
-                AVLinearPCMIsBigEndianKey: false,
-            ])
-            guard reader.canAdd(videoOutput), reader.canAdd(audioOutput) else { throw MediaExportError.cannotRead }
-            reader.add(videoOutput)
-            reader.add(audioOutput)
-
-            let writer = try AVAssetWriter(outputURL: temp, fileType: .mp4)
-            writer.shouldOptimizeForNetworkUse = true
-            let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatHint)
-            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 192_000,
-            ])
-            guard writer.canAdd(videoInput), writer.canAdd(audioInput) else { throw MediaExportError.cannotWrite }
-            writer.add(videoInput)
-            writer.add(audioInput)
-
-            guard reader.startReading(), writer.startWriting() else { throw MediaExportError.cannotWrite }
-            writer.startSession(atSourceTime: .zero)
-            async let video = pump(videoOutput, into: videoInput, label: "video")
-            async let audio = pump(audioOutput, into: audioInput, label: "audio", limiter: PeakLimiter(rate: 48_000, channels: 2))
-            let (videoOK, audioOK) = await (video, audio)
-            await writer.finishWriting()
-            guard videoOK, audioOK, reader.status == .completed, writer.status == .completed else {
-                throw writer.error ?? reader.error ?? MediaExportError.cannotWrite
+            var removal: EchoRemoval?
+            if audioTracks.count == 2 {
+                do {
+                    removal = try EchoRemoval.prepare(asset: asset, system: audioTracks[0], microphone: audioTracks[1])
+                } catch {
+                    NSLog("Snaps: couldn't look for echo in the recording: \(error)")
+                }
+            }
+            do {
+                try await writeMix(of: asset, video: videoTrack, formatHint: formatHint, audio: audioTracks, removingEcho: removal, to: temp)
+            } catch where removal != nil {
+                NSLog("Snaps: couldn't remove the echo, mixing without: \(error)")
+                try await writeMix(of: asset, video: videoTrack, formatHint: formatHint, audio: audioTracks, removingEcho: nil, to: temp)
             }
         }.value
 
         _ = try FileManager.default.replaceItemAt(url, withItemAt: temp)
     }
 
-    private static func pump(_ output: AVAssetReaderOutput, into input: AVAssetWriterInput, label: String, limiter: PeakLimiter? = nil) async -> Bool {
+    private static func writeMix(
+        of asset: AVAsset,
+        video videoTrack: AVAssetTrack,
+        formatHint: CMFormatDescription?,
+        audio audioTracks: [AVAssetTrack],
+        removingEcho removal: EchoRemoval?,
+        to temp: URL
+    ) async throws {
+        try? FileManager.default.removeItem(at: temp)
+        let reader = try AVAssetReader(asset: asset)
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
+        guard reader.canAdd(videoOutput) else { throw MediaExportError.cannotRead }
+        reader.add(videoOutput)
+
+        let nextAudio: () throws -> CMSampleBuffer?
+        if let removal {
+            let system = AVAssetReaderAudioMixOutput(audioTracks: [audioTracks[0]], audioSettings: EchoRemoval.pcmSettings)
+            let microphone = AVAssetReaderAudioMixOutput(audioTracks: [audioTracks[1]], audioSettings: EchoRemoval.pcmSettings)
+            guard reader.canAdd(system), reader.canAdd(microphone) else { throw MediaExportError.cannotRead }
+            reader.add(system)
+            reader.add(microphone)
+            let mix = try EchoFreeMix(removal: removal, microphone: microphone, system: system)
+            nextAudio = mix.next
+        } else {
+            let audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: EchoRemoval.pcmSettings)
+            guard reader.canAdd(audioOutput) else { throw MediaExportError.cannotRead }
+            reader.add(audioOutput)
+            nextAudio = audioOutput.copyNextSampleBuffer
+        }
+
+        let writer = try AVAssetWriter(outputURL: temp, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: formatHint)
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 192_000,
+        ])
+        guard writer.canAdd(videoInput), writer.canAdd(audioInput) else { throw MediaExportError.cannotWrite }
+        writer.add(videoInput)
+        writer.add(audioInput)
+
+        guard reader.startReading(), writer.startWriting() else { throw MediaExportError.cannotWrite }
+        writer.startSession(atSourceTime: .zero)
+        async let video = pump(videoOutput.copyNextSampleBuffer, into: videoInput, label: "video")
+        async let audio = pump(nextAudio, into: audioInput, label: "audio", limiter: PeakLimiter(rate: 48_000, channels: 2))
+        let (videoOK, audioOK) = await (video, audio)
+        if videoOK, audioOK {
+            await writer.finishWriting()
+        } else {
+            reader.cancelReading()
+            writer.cancelWriting()
+        }
+        guard videoOK, audioOK, reader.status == .completed, writer.status == .completed else {
+            throw writer.error ?? reader.error ?? MediaExportError.cannotWrite
+        }
+    }
+
+    private static func pump(_ next: @escaping () throws -> CMSampleBuffer?, into input: AVAssetWriterInput, label: String, limiter: PeakLimiter? = nil) async -> Bool {
         let queue = DispatchQueue(label: "dev.nearby.Snaps.mix.\(label)")
-        nonisolated(unsafe) let output = output
+        nonisolated(unsafe) let next = next
         nonisolated(unsafe) let input = input
         nonisolated(unsafe) let limiter = limiter
         return await withCheckedContinuation { continuation in
             input.requestMediaDataWhenReady(on: queue) {
                 while input.isReadyForMoreMediaData {
-                    let next = output.copyNextSampleBuffer()
                     // The limiter holds a little back; a nil buffer asks it for the rest.
                     do {
+                        let next = try next()
                         let buffer: CMSampleBuffer?
                         if let limiter {
                             buffer = try limiter.limit(next)
